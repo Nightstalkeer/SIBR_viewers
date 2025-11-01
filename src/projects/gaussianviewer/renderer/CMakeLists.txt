@@ -41,7 +41,6 @@ target_link_libraries(${PROJECT_NAME}
 	sibr_view
 	sibr_assets
 	sibr_renderer
-	sibr_basic
 	CUDA::cudart
 	CudaRasterizer
 )
@@ -57,7 +56,6 @@ target_link_libraries(${PROJECT_NAME}
 	sibr_view
 	sibr_assets
 	sibr_renderer
-	sibr_basic
 	CUDA::cudart
 	CudaRasterizer
 )

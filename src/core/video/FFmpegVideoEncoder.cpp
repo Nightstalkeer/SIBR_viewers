@@ -40,10 +40,9 @@ namespace sibr {
 #ifndef HEADLESS
 		/** Init FFMPEG, registering available codec plugins. */
 		if (!ffmpegInitDone) {
-			SIBR_LOG << "[FFMPEG] Registering all." << std::endl;
-			// Ignore next line warning.
-#pragma warning(suppress : 4996)
-			av_register_all();
+			SIBR_LOG << "[FFMPEG] Initializing FFmpeg." << std::endl;
+			// av_register_all() is deprecated and removed in FFmpeg 5.0+
+			// No explicit initialization is needed in modern FFmpeg versions
 			ffmpegInitDone = true;
 		}
 		
@@ -79,10 +78,16 @@ namespace sibr {
 		}
 
 		if (video_st) {
-			avcodec_close(video_st->codec);
-			av_free(frameYUV);
+			// In FFmpeg 4.0+, avcodec_close was removed
+			// The codec context is freed with avformat_free_context
+			if (pCodecCtx) {
+				avcodec_free_context(&pCodecCtx);
+			}
+			av_frame_free(&frameYUV);
 		}
-		avio_close(pFormatCtx->pb);
+		if (pFormatCtx && pFormatCtx->pb) {
+			avio_close(pFormatCtx->pb);
+		}
 		avformat_free_context(pFormatCtx);
 
 		needFree = false;
@@ -105,10 +110,13 @@ namespace sibr {
 
 		auto out_file = filepath.c_str();
 
-
 		pFormatCtx = avformat_alloc_context();
 
 		fmt = av_guess_format(NULL, out_file, NULL);
+		if (!fmt) {
+			SIBR_WRG << "[FFMPEG] Could not guess output format." << std::endl;
+			return;
+		}
 		pFormatCtx->oformat = fmt;
 
 		const bool isH264 = pFormatCtx->oformat->video_codec == AV_CODEC_ID_H264;
@@ -117,8 +125,8 @@ namespace sibr {
 		} else {
 			SIBR_LOG << "[FFMPEG] Found codec with ID " << pFormatCtx->oformat->video_codec << " (not H264)." << std::endl;
 		}
-		
-		if (avio_open(&pFormatCtx->pb, out_file, AVIO_FLAG_READ_WRITE) < 0) {
+
+		if (avio_open(&pFormatCtx->pb, out_file, AVIO_FLAG_WRITE) < 0) {
 			SIBR_WRG << "[FFMPEG] Could not open file " << filepath << std::endl;
 			return;
 		}
@@ -129,14 +137,20 @@ namespace sibr {
 			return;
 		}
 
-		video_st = avformat_new_stream(pFormatCtx, pCodec);
+		video_st = avformat_new_stream(pFormatCtx, NULL);
 
 		if (video_st == NULL) {
 			SIBR_WRG << "[FFMPEG] Could not create stream." << std::endl;
 			return;
 		}
 
-		pCodecCtx = video_st->codec;
+		// Create a new codec context (FFmpeg 4.0+ way)
+		pCodecCtx = avcodec_alloc_context3(pCodec);
+		if (!pCodecCtx) {
+			SIBR_WRG << "[FFMPEG] Could not allocate codec context." << std::endl;
+			return;
+		}
+
 		pCodecCtx->codec_id = fmt->video_codec;
 		pCodecCtx->codec_type = AVMEDIA_TYPE_VIDEO;
 		pCodecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
@@ -165,11 +179,26 @@ namespace sibr {
 			SIBR_WRG << "[FFMPEG] Failed to open encoder, error: " << res << std::endl;
 			return;
 		}
+
+		// Copy codec parameters to stream (FFmpeg 4.0+ requirement)
+		res = avcodec_parameters_from_context(video_st->codecpar, pCodecCtx);
+		if (res < 0) {
+			SIBR_WRG << "[FFMPEG] Failed to copy codec parameters: " << res << std::endl;
+			return;
+		}
+
 		// Write the file header.
-		avformat_write_header(pFormatCtx, NULL);
+		if (avformat_write_header(pFormatCtx, NULL) < 0) {
+			SIBR_WRG << "[FFMPEG] Failed to write header." << std::endl;
+			return;
+		}
 
 		// Prepare the scratch frame.
 		frameYUV = av_frame_alloc();
+		if (!frameYUV) {
+			SIBR_WRG << "[FFMPEG] Could not allocate frame." << std::endl;
+			return;
+		}
 		frameYUV->format = (int)pCodecCtx->pix_fmt;
 		frameYUV->width = w;
 		frameYUV->height = h;
@@ -181,6 +210,10 @@ namespace sibr {
 		yuSize[1] = frameYUV->linesize[1] * h / 2;
 
 		pkt = av_packet_alloc();
+		if (!pkt) {
+			SIBR_WRG << "[FFMPEG] Could not allocate packet." << std::endl;
+			return;
+		}
 
 		initWasFine = true;
 		needFree = true;
@@ -229,17 +262,33 @@ namespace sibr {
 #ifndef HEADLESS
 	bool FFVideoEncoder::encode(AVFrame * frame)
 	{
-		int got_picture = 0;
-
-		int ret = avcodec_encode_video2(pCodecCtx, pkt, frameYUV, &got_picture);
+		// FFmpeg 3.0+ new encoding API
+		int ret = avcodec_send_frame(pCodecCtx, frameYUV);
 		if (ret < 0) {
-			SIBR_WRG << "[FFMPEG] Failed to encode frame." << std::endl;
+			SIBR_WRG << "[FFMPEG] Failed to send frame to encoder." << std::endl;
 			return false;
 		}
-		if (got_picture == 1) {
+
+		// Receive encoded packets (may be more than one per frame or none)
+		while (ret >= 0) {
+			ret = avcodec_receive_packet(pCodecCtx, pkt);
+			if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+				// EAGAIN: more data needed, EOF: no more packets
+				break;
+			} else if (ret < 0) {
+				SIBR_WRG << "[FFMPEG] Error during encoding: " << ret << std::endl;
+				return false;
+			}
+
+			// Write the encoded packet
 			pkt->stream_index = video_st->index;
-			ret = av_write_frame(pFormatCtx, pkt);
+			ret = av_interleaved_write_frame(pFormatCtx, pkt);
 			av_packet_unref(pkt);
+
+			if (ret < 0) {
+				SIBR_WRG << "[FFMPEG] Error writing frame." << std::endl;
+				return false;
+			}
 		}
 
 		return true;

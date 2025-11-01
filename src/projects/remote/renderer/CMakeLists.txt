@@ -36,7 +36,6 @@ target_link_libraries(${PROJECT_NAME}
 	sibr_view
 	sibr_assets
 	sibr_renderer
-	sibr_basic
 )
 else()
 target_link_libraries(${PROJECT_NAME}
@@ -50,7 +49,6 @@ target_link_libraries(${PROJECT_NAME}
 	sibr_view
 	sibr_assets
 	sibr_renderer
-	sibr_basic
 )
 endif()
 
